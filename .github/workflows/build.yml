@@ -12,7 +12,7 @@ on:
         required: false
         type: choice
         options: [gcc, clang]
-        default: gcc
+        default: clang
       kernel_branch:
         description: '分支 / 标签'
         required: true
@@ -506,18 +506,24 @@ jobs:
             ln=$(grep -nE '\*\*\* \[' "$f" | head -1 | cut -d: -f1)
             if [ -n "${ln:-}" ]; then sed -n "$((ln>60?ln-60:1)),${ln}p" "$f"; fi
           }
+          # LD 选择：clang 模式 LD 已在 EXTRA_FLAGS 里指向 ld.lld，这里必须留空
+          if [ "${LLVM_MODE:-0}" = "1" ]; then
+            LD_FLAGS=""
+          else
+            LD_FLAGS="LD=${CROSS}ld ld-name=bfd"
+          fi
           # 先只编 Image.gz，避免 modules/dtbs 失败把内核目标带崩
           make O=out ARCH=arm64 CROSS_COMPILE="${CROSS}" CROSS_COMPILE_ARM32=arm-linux-gnueabihf- CC="${CC_OVERRIDE}" ${EXTRA_FLAGS} \
-            LD="${CROSS}ld" ld-name=bfd \
+            ${LD_FLAGS} \
             HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" KBUILD_HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" \
             -j"$(nproc --all)" Image.gz > /tmp/build.log 2>&1
           RC=$?
           # dtb 与模块单独构建，失败只记录不致命
           make O=out ARCH=arm64 CROSS_COMPILE="${CROSS}" CROSS_COMPILE_ARM32=arm-linux-gnueabihf- CC="${CC_OVERRIDE}" ${EXTRA_FLAGS} \
-            LD="${CROSS}ld" ld-name=bfd HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" KBUILD_HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" \
+            ${LD_FLAGS} HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" KBUILD_HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" \
             -j"$(nproc --all)" dtbs >> /tmp/build.log 2>&1 || true
           make O=out ARCH=arm64 CROSS_COMPILE="${CROSS}" CROSS_COMPILE_ARM32=arm-linux-gnueabihf- CC="${CC_OVERRIDE}" ${EXTRA_FLAGS} \
-            LD="${CROSS}ld" ld-name=bfd HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" KBUILD_HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" \
+            ${LD_FLAGS} HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" KBUILD_HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" \
             -j"$(nproc --all)" modules >> /tmp/build.log 2>&1 || true
           # modpost 对少数无关 .ko 报错不算失败，只要 Image.gz 产出即可
           if [ -f out/arch/arm64/boot/Image.gz ]; then
