@@ -115,7 +115,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq binutils-aarch64-linux-gnu gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf
           if [ "${{ inputs.toolchain }}" = "clang" ]; then
-            sudo apt-get install -y -qq clang llvm lld libelf-dev
+            sudo apt-get install -y -qq clang llvm lld libelf-dev binutils-arm-linux-gnueabihf
+            arm-linux-gnueabihf-as --version | head -1
             # 内核要求 GCC>=5.1，即使 CC=clang 也要过这道检查；指向 host gcc 的 --version 即可
             CCBIN="clang"
             LLVM="1"
@@ -482,7 +483,9 @@ jobs:
           # clang 模式：额外把 LD/AR/OBJCOPY 指到 LLVM 版本，并放宽老代码的告警
           EXTRA_FLAGS=""
           if [ "${LLVM_MODE:-0}" = "1" ]; then
-            EXTRA_FLAGS="LD=ld.lld AR=aarch64-linux-gnu-ar NM=aarch64-linux-gnu-nm OBJDUMP=aarch64-linux-gnu-objdump STRIP=aarch64-linux-gnu-strip CLANG_TRIPLE=aarch64-linux-gnu- KCFLAGS=-Wno-error=implicit-function-declaration,-Wno-error=implicit-int,-Wno-error=incompatible-pointer-types,-Wno-error=int-conversion,-Wno-error=unused-but-set-variable,-Wno-error=misleading-indentation,-Wno-error=format"
+            # AS=arm-linux-gnueabihf-as 是必须的：4.9 的 arch/arm64/kernel/vdso32/Makefile 直接用 $(AS)，
+            # 不指定就会落到宿主机 /usr/bin/as，报 "unrecognized option '-EL'"
+            EXTRA_FLAGS="LD=ld.lld AR=aarch64-linux-gnu-ar NM=aarch64-linux-gnu-nm OBJDUMP=aarch64-linux-gnu-objdump STRIP=aarch64-linux-gnu-strip CLANG_TRIPLE=aarch64-linux-gnu- AS=arm-linux-gnueabihf-as KCFLAGS=-Wno-error=implicit-function-declaration,-Wno-error=implicit-int,-Wno-error=incompatible-pointer-types,-Wno-error=int-conversion,-Wno-error=unused-but-set-variable,-Wno-error=misleading-indentation,-Wno-error=format"
             # OBJCOPY 必须用 GNU binutils：llvm-objcopy 不认 4.9 vmlinux 的 .rela.dyn 链接字段
             echo "[+ ] clang 模式 EXTRA_FLAGS 已设置（OBJCOPY 保持 GNU）"
           fi
