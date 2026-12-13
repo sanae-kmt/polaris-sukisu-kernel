@@ -104,8 +104,10 @@ vendor/
   ksu-builtin-new.tar.gz           SukiSU Nova builtin-new 源码（4.9 用这个）
   ksu-main.tar.gz                  main 分支（需要 KPROBES，4.9 用不了，仅参考）
 docs/
-  操作手册.md                      从触发 CI 到刷入验证的完整步骤
+  操作手册.md                      中文：从触发 CI 到刷入验证的完整步骤
+  manual.en.md                     English twin of the same manual
   troubleshooting.md               按现象分诊：编不过 / 刷完不开机 / 管理器显示未安装
+  troubleshooting.en.md            English twin
 flash_boot_sukisu.sh               刷 boot 并自动比对 sha256，失败自动回滚
 rollback_boot.sh                   一键恢复原厂 boot
 ```
@@ -118,6 +120,7 @@ rollback_boot.sh                   一键恢复原厂 boot
 - [SukiSU Nova 集成指导](https://sukisu.org/zh/guide/how-to-integrate)
 - [SukiSU-Nova/SukiSU-Nova](https://github.com/SukiSU-Nova/SukiSU-Nova)
 - [LineageOS/android_kernel_xiaomi_sdm845](https://github.com/LineageOS/android_kernel_xiaomi_sdm845)
+- [English README](README.en.md) — English translation of this page
 
 ## 许可
 
