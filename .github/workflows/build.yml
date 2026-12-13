@@ -32,9 +32,9 @@ on:
         required: true
         default: 'builtin-new'
       config_source:
-        description: '配置来源：defconfig=源码自带 / extracted=原厂 boot 提取的完整配置'
+        description: '配置来源：extracted=仓库 configs/ 下的完整配置快照（推荐）/ defconfig=内核源码自带'
         required: true
-        default: 'defconfig'
+        default: 'extracted'
       dtb_mode:
         description: '如何把 dtb 拼到内核后：auto=有 Image.gz-dtb 就用，否则用原始 dtb 重建；off=不拼（仅调试）'
         required: false
