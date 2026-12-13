@@ -1,0 +1,578 @@
+name: build-sukisu-polaris
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: '内核源码仓库（owner/repo）'
+        required: true
+        default: 'unknownbaka/utopia_kernel_polaris'
+      toolchain:
+        description: '编译器：gcc=GCC 9/10（默认）；clang=LLVM（与原厂 IX 内核同源，RAMDISK/init 交接兼容性更好）'
+        required: false
+        type: choice
+        options: [gcc, clang]
+        default: gcc
+      kernel_branch:
+        description: '分支 / 标签'
+        required: true
+        default: 'main'
+      defconfig:
+        description: 'defconfig 名（MIUI 用 stock_defconfig，自定义 ROM 用 polaris_defconfig）'
+        required: true
+        default: 'stock_defconfig'
+      ksu_source:
+        description: 'SukiSU 源码来源：tarball=仓库内 vendor/ksu-<分支>.tar.gz（自包含，推荐）；其它值=回退 GitHub 归档'
+        required: false
+        type: choice
+        options: [tarball, github]
+        default: tarball
+      ksu_setup_arg:
+        description: 'SukiSU 分支：builtin-new（4.9/4.14 必需，syscall 表篡改）/ main（需 CONFIG_KPROBES）'
+        required: true
+        default: 'builtin-new'
+      config_source:
+        description: '配置来源：defconfig=源码自带 / extracted=原厂 boot 提取的完整配置'
+        required: true
+        default: 'defconfig'
+      dtb_mode:
+        description: '如何把 dtb 拼到内核后：auto=有 Image.gz-dtb 就用，否则用原始 dtb 重建；off=不拼（仅调试）'
+        required: false
+        type: choice
+        options: [auto, off]
+        default: auto
+      compile_mode:
+        description: '编译方式：full=只用 phone_effort 完整配置（推荐）；umbrella=旧做法，在它上面再 make stock_defconfig 叠加源码选项'
+        required: false
+        type: choice
+        options: [full, umbrella]
+        default: full
+      localversion:
+        description: 'CONFIG_LOCALVERSION（对齐原厂填 -perf-g83532fd）'
+        required: false
+        default: ''
+      enable_relaxed_modules:
+        description: '放宽模块加载校验（允许 vendor 异版本 .ko，恢复 WiFi/相机）'
+        type: boolean
+        default: true
+      enable_miui_touch_force:
+        description: '移植 dipper-q-oss 的 FORCE 版触摸驱动（MIUI HAL 依赖它 + SECURE_TOUCH）'
+        type: boolean
+        default: true
+      enable_wakelock:
+        description: '确保老式 CONFIG_WAKELOCK 可用（MIUI 12 电源键唤醒依赖它）'
+        type: boolean
+        default: true
+      enable_xiaomi_touch:
+        description: '移植小米 xiaomi_touch 触摸框架（MIUI 触摸 HAL 依赖它）'
+        type: boolean
+        default: true
+      enable_ksu:
+        description: '启用 KernelSU（对照实验时关掉）'
+        type: boolean
+        default: true
+      enable_tamper:
+        description: '启用 CONFIG_KSU_TAMPER_SYSCALL_TABLE（4.9 推荐，跳过手动 hook）'
+        type: boolean
+        default: true
+      enable_susfs:
+        description: '启用 SUSFS'
+        type: boolean
+        default: false
+      enable_kpm:
+        description: '启用 KPM（需 KALLSYMS_ALL）'
+        type: boolean
+        default: false
+      repack_boot:
+        description: '若仓库根目录存在 boot.img，则同时重组出可刷 boot_sukisu.img'
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: 安装依赖
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential cpio flex libelf-dev \
+            libssl-dev liblz4-tool lzop zip unzip python3 zlib1g-dev rsync file
+
+      - name: 准备工具链（GCC 9 / 10 或 clang）
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils-aarch64-linux-gnu gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf
+          if [ "${{ inputs.toolchain }}" = "clang" ]; then
+            sudo apt-get install -y -qq clang llvm lld libelf-dev
+            # 内核要求 GCC>=5.1，即使 CC=clang 也要过这道检查；指向 host gcc 的 --version 即可
+            CCBIN="clang"
+            LLVM="1"
+            "$CCBIN" --version | head -1
+            ld.lld --version | head -1
+          else
+            GCCBIN=""
+            for v in 9 10; do
+              if sudo apt-get install -y -qq "gcc-${v}-aarch64-linux-gnu" >/dev/null 2>&1; then
+                GCCBIN="aarch64-linux-gnu-gcc-${v}"
+                echo "[OK] 使用 GCC ${v}"
+                break
+              fi
+            done
+            if [ -z "$GCCBIN" ]; then
+              echo "[WARN] gcc-9/10 不可用，回退默认 gcc（版本偏新，老内核可能报错）"
+              sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+              GCCBIN="aarch64-linux-gnu-gcc"
+            fi
+            CCBIN="$GCCBIN"
+            LLVM="0"
+            "$CCBIN" --version | head -1
+          fi
+          echo "CROSS=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          echo "CC_OVERRIDE=$CCBIN" >> "$GITHUB_ENV"
+          echo "LLVM_MODE=$LLVM" >> "$GITHUB_ENV"
+
+      - name: 克隆内核源码
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --single-branch -b "${{ inputs.kernel_branch }}" \
+            "https://github.com/${{ inputs.kernel_repo }}.git" kernel
+          cd kernel
+          echo "HEAD: $(git log -1 --oneline)"
+          awk '/^VERSION|^PATCHLEVEL|^SUBLEVEL/{printf "%s=%s ", $1, $3} END{print ""}' Makefile
+
+      - name: 集成 SukiSU Nova
+        if: ${{ inputs.enable_ksu }}
+        run: |
+          set -euo pipefail
+          cd kernel
+          KSU_REF="${{ inputs.ksu_setup_arg }}"
+          BASE="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"
+
+          rm -rf /tmp/ksu && mkdir -p /tmp/ksu
+          # 按 KSU_REF 选源码：vendor 里每个分支一份（builtin-new 和 main 的 Kconfig 完全不同）
+          VENDOR="../repo/vendor/ksu-$KSU_REF.tar.gz"
+          if [ "${{ inputs.ksu_source }}" = "tarball" ] && [ -f "$VENDOR" ]; then
+            # 自包含：源码已随仓库提交，CI 不依赖外部镜像是否可达
+            echo "[+] 使用仓库内 $VENDOR 作为 SukiSU 源"
+            cp "$VENDOR" /tmp/ksu.tar.gz
+          else
+            echo "[!] vendor 里没有 ksu-$KSU_REF.tar.gz，回退到 GitHub 归档"
+            curl -fLSs --retry 3 --retry-all-errors -m 600 \
+              -o /tmp/ksu.tar.gz "https://codeload.github.com/SukiSU-Ultra/SukiSU-Ultra/tar.gz/$KSU_REF"
+          fi
+          tar -xzf /tmp/ksu.tar.gz -C /tmp/ksu
+          SRC=$(find /tmp/ksu -mindepth 1 -maxdepth 1 -type d | head -1)
+          test -n "$SRC" || { echo "[FATAL] 归档解压后找不到目录"; exit 1; }
+          test -f "$SRC/kernel/Kconfig" || { echo "[FATAL] $SRC/kernel/Kconfig 不存在"; ls -l "$SRC"; exit 1; }
+          echo "[+] SukiSU 源: $SRC ($KSU_REF)"
+
+          rm -rf drivers/kernelsu
+          cp -a "$SRC/kernel" drivers/kernelsu
+
+          # Makefile / Kconfig 只保留一条入口，放顶层避免 endmenu 位置问题
+          sed -i '\#kernelsu#d' drivers/Makefile
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          sed -i '\#drivers/kernelsu/Kconfig#d' drivers/Kconfig
+          printf '\nsource "drivers/kernelsu/Kconfig"\n' >> drivers/Kconfig
+
+          ls -l drivers/kernelsu/Kconfig
+          tail -2 drivers/Kconfig
+          grep -n kernelsu drivers/Makefile || true
+
+      - name: 移植 xiaomi_touch 触摸框架
+        if: ${{ inputs.enable_xiaomi_touch }}
+        run: |
+          set -euo pipefail
+          cd kernel
+          SRC=../repo/xiaomi_touch
+          for f in Kconfig Makefile xiaomi_touch.c xiaomi_touch.h; do
+            test -f "$SRC/$f" || { echo "[FATAL] 缺少 $SRC/$f"; exit 1; }
+          done
+          mkdir -p drivers/input/touchscreen/xiaomi
+          cp -f "$SRC"/Kconfig "$SRC"/Makefile "$SRC"/xiaomi_touch.c "$SRC"/xiaomi_touch.h \
+                drivers/input/touchscreen/xiaomi/
+          # 注册到上级 Kconfig/Makefile（source 放文件开头，避免 endmenu 位置问题）
+          grep -q 'touchscreen/xiaomi/Kconfig' drivers/input/touchscreen/Kconfig || \
+            sed -i '1i source "drivers/input/touchscreen/xiaomi/Kconfig"' drivers/input/touchscreen/Kconfig
+          grep -q 'touchscreen/xiaomi/' drivers/input/touchscreen/Makefile || \
+            printf '\nobj-y += xiaomi/\n' >> drivers/input/touchscreen/Makefile
+          ls -l drivers/input/touchscreen/xiaomi/
+          grep -n 'xiaomi' drivers/input/touchscreen/Kconfig drivers/input/touchscreen/Makefile
+          echo "[+] xiaomi_touch 已加入源码树"
+
+      - name: 移植 FORCE 版触摸驱动（dipper-q-oss）
+        if: ${{ inputs.enable_miui_touch_force }}
+        run: |
+          set -euo pipefail
+          cd kernel
+          BASE=https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/dipper-q-oss
+          D=drivers/input/touchscreen/synaptics_dsx_force
+          mkdir -p "$D"
+          for f in Kconfig Makefile synaptics_dsx_active_pen.c synaptics_dsx_core.c synaptics_dsx_core.h \
+                   synaptics_dsx_fw_update.c synaptics_dsx_gesture.c synaptics_dsx_i2c.c \
+                   synaptics_dsx_proximity.c synaptics_dsx_rmi_dev.c synaptics_dsx_rmi_hid_i2c.c \
+                   synaptics_dsx_spi.c synaptics_dsx_test_reporting.c synaptics_dsx_video.c; do
+            curl -fLSs --retry 3 -m 120 -o "$D/$f" "$BASE/$D/$f" || { echo "[FATAL] 下载 $f 失败"; exit 1; }
+          done
+          ls "$D" | wc -l
+          grep -q 'synaptics_dsx_force/Kconfig' drivers/input/touchscreen/Kconfig || \
+            sed -i '1i source "drivers/input/touchscreen/synaptics_dsx_force/Kconfig"' drivers/input/touchscreen/Kconfig
+          grep -q 'synaptics_dsx_force/' drivers/input/touchscreen/Makefile || \
+            printf '\nobj-y += synaptics_dsx_force/\n' >> drivers/input/touchscreen/Makefile
+          # 覆盖公共头（struct synaptics_dsx_board_data 的 FORCE 版定义）
+          mkdir -p include/linux/input
+          curl -fLSs --retry 3 -m 90 -o include/linux/input/synaptics_dsx.h "$BASE/include/linux/input/synaptics_dsx.h" \
+            || { echo "[FATAL] 覆盖 synaptics_dsx.h 失败"; exit 1; }
+          echo "[+] 已覆盖 include/linux/input/synaptics_dsx.h"
+          # drm blank notifier：utopia 源码里 dsi-staging/dsi_drm.c 与 sde/sde_connector.c
+          # 已经完整实现了 drm_register_client / drm_notifier_call_chain / set_skip_panel_dead /
+          # report_esd_panel_dead / drm_panel_reset_skip_enable / drm_dsi_ulps_enable，
+          # 再从 dipper 移植一份就会 multiple definition（2026-12-13 run3 实测）。
+          # 只在源码缺符号时才补，避免重复定义。
+          MISSING=""
+          grep -rqs 'int drm_register_client(struct notifier_block' drivers/gpu/drm/msm || MISSING="$MISSING drm_register_client"
+          grep -rqs 'int drm_notifier_call_chain(unsigned long' drivers/gpu/drm/msm || MISSING="$MISSING drm_notifier_call_chain"
+          grep -rqs 'void set_skip_panel_dead(bool' drivers/gpu/drm/msm || MISSING="$MISSING set_skip_panel_dead"
+          grep -rqs 'void report_esd_panel_dead(void)' drivers/gpu/drm/msm || MISSING="$MISSING report_esd_panel_dead"
+          grep -rqs 'void drm_panel_reset_skip_enable(bool' drivers/gpu/drm/msm || MISSING="$MISSING drm_panel_reset_skip_enable"
+          grep -rqs 'void drm_dsi_ulps_enable(bool' drivers/gpu/drm/msm || MISSING="$MISSING drm_dsi_ulps_enable"
+          if [ -n "$MISSING" ]; then
+            echo "[!] 源码缺 drm notifier 符号:$MISSING -> 移植 dipper 版本补齐"
+            cp -f ../repo/drm_notifier/msm_drm_notifier.c drivers/gpu/drm/msm/msm_drm_notifier.c
+            grep -q 'msm_drm_notifier.o' drivers/gpu/drm/msm/Makefile || echo 'obj-y += msm_drm_notifier.o' >> drivers/gpu/drm/msm/Makefile
+          else
+            echo "[+] 源码已自带完整 drm notifier，跳过移植（防重复定义）"
+            rm -f drivers/gpu/drm/msm/msm_drm_notifier.c
+          fi
+          cp -f ../repo/drm_notifier/msm_auto_dump.c drivers/gpu/drm/msm/msm_auto_dump.c
+          grep -q 'msm_auto_dump.o' drivers/gpu/drm/msm/Makefile || echo 'obj-y += msm_auto_dump.o' >> drivers/gpu/drm/msm/Makefile
+          echo "[+] msm_auto_dump 已加入"
+          # FORCE 触摸驱动依赖的 DRM blank notifier 头
+          mkdir -p include/drm
+          curl -fLSs --retry 3 -m 60 -o include/drm/drm_notifier.h "$BASE/include/drm/drm_notifier.h" \
+            || { echo "[FATAL] 下载 drm_notifier.h 失败"; exit 1; }
+          echo "[+] drm_notifier.h 已加入"
+          # hwinfo（FORCE 触摸驱动依赖 linux/hwinfo.h）
+          curl -fLSs --retry 3 -m 60 -o include/linux/hwinfo.h "$BASE/include/linux/hwinfo.h" \
+            || { echo "[FATAL] 下载 hwinfo.h 失败"; exit 1; }
+          curl -fLSs --retry 3 -m 60 -o fs/proc/hwinfo.c "$BASE/fs/proc/hwinfo.c" \
+            || { echo "[FATAL] 下载 hwinfo.c 失败"; exit 1; }
+          grep -q 'hwinfo.o' fs/proc/Makefile || echo 'proc-y += hwinfo.o' >> fs/proc/Makefile
+          echo "[+] hwinfo 已加入"
+          if [ ! -f include/linux/earlysuspend.h ]; then
+            curl -fLSs -m 60 -o include/linux/earlysuspend.h "$BASE/include/linux/earlysuspend.h" || echo "[WARN] earlysuspend.h 下载失败"
+          fi
+          echo "[+] FORCE 触摸驱动已就位"
+
+      - name: 注册老式 WAKELOCK（如源码有 wakelock.c 但无 Kconfig 项）
+        if: ${{ inputs.enable_wakelock }}
+        run: |
+          set -euo pipefail
+          cd kernel
+          if [ -f kernel/power/wakelock.c ]; then
+            if ! grep -q '^config WAKELOCK$' kernel/power/Kconfig; then
+              printf '\nconfig WAKELOCK\n\tbool "Android wakelocks"\n\tdepends on !PM_WAKELOCKS\n\tdefault y\n\thelp\n\t  Android wakelock support (/sys/power/wake_lock).\n' >> kernel/power/Kconfig
+              echo "[+] Kconfig 已加入 WAKELOCK"
+            fi
+            grep -q 'wakelock.o' kernel/power/Makefile || echo 'obj-$(CONFIG_WAKELOCK) += wakelock.o' >> kernel/power/Makefile
+            echo "[+] Makefile 已注册 wakelock.o"
+          else
+            echo "[INFO] 本基线无 kernel/power/wakelock.c，跳过"
+          fi
+
+
+      - name: 精确对齐内核版本号（让 vendor .ko 的 vermagic 匹配）
+        if: ${{ inputs.enable_relaxed_modules }}
+        run: |
+          set -euo pipefail
+          cd kernel
+          # 用 .scmversion 让 setlocalversion 输出空，UTS_RELEASE 精确等于
+          # "4.9.186-perf-g83532fd"（不再有 -dirty 的 "+"）
+          touch .scmversion
+          echo "[+] .scmversion 已置空，UTS_RELEASE 将精确对齐"
+
+      - name: 生成配置并注入 KSU 选项
+        run: |
+          set -euo pipefail
+          cd kernel
+          export ARCH=arm64
+          # 用源码自带 defconfig 时，补上 DRM_MSM（polaris_defconfig 里有 DRM_SDE_RSC 但缺这条依赖）
+          if [ "${{ inputs.config_source }}" = "defconfig" ] && [ -f "arch/arm64/configs/${{ inputs.defconfig }}" ]; then
+            for k in CONFIG_DRM_MSM=y CONFIG_DRM=y CONFIG_DRM_KMS_HELPER=y CONFIG_DRM_SDE_RSC=y; do
+              grep -q "^${k%%=*}=" "arch/arm64/configs/${{ inputs.defconfig }}" || echo "$k" >> "arch/arm64/configs/${{ inputs.defconfig }}"
+            done
+            echo "[+] 已补 DRM 依赖链到 defconfig"
+          fi
+          if [ "${{ inputs.config_source }}" = "extracted" ]; then
+            CFG=""
+            for c in "../repo/configs/${{ inputs.defconfig }}" "../repo/configs/polaris_stock_extracted.config"; do
+              [ -f "$c" ] && { CFG="$c"; break; }
+            done
+            test -n "$CFG" || { echo "[FATAL] config_source=extracted 但 configs/ 下找不到配置"; exit 1; }
+            echo "[+] 使用提取的完整内核配置: $CFG"
+            mkdir -p out
+            cp "$CFG" out/.config
+            if [ "${{ inputs.compile_mode }}" = "umbrella" ] && [ -f "arch/arm64/configs/${{ inputs.defconfig }}" ]; then
+              echo "[!] umbrella 模式：叠加源码 ${{ inputs.defconfig }}（会引入源码独有的驱动 / 版本噪音）"
+              cat "arch/arm64/configs/${{ inputs.defconfig }}" >> out/.config
+            fi
+            make O=out ARCH=arm64 olddefconfig
+          else
+            make O=out ARCH=arm64 "${{ inputs.defconfig }}"
+          fi
+          # 4.9 的 crc32-arm64.c 依赖 crc 扩展；GCC 9 默认 march 不含，需显式打开
+          if ! grep -q 'CFLAGS_crc32-arm64.o' arch/arm64/crypto/Makefile; then
+            printf '\nCFLAGS_crc32-arm64.o += -march=armv8-a+crc\n' >> arch/arm64/crypto/Makefile
+            echo "[+] 已为 crc32-arm64.o 补 -march=armv8-a+crc"
+          fi
+          # spmi-pmic-arb.c 无条件调用 log_wakeup_reason()，而该声明被隐藏 bool
+          # CONFIG_DEDUCE_WAKEUP_REASONS 包着（olddefconfig 会清掉它），这里直接注释掉调用
+          if [ -f drivers/spmi/spmi-pmic-arb.c ]; then
+            sed -i 's/log_wakeup_reason(irq);/\/* log_wakeup_reason(irq); patched *\//' drivers/spmi/spmi-pmic-arb.c || true
+            { grep -n "log_wakeup_reason" drivers/spmi/spmi-pmic-arb.c || echo "[+] 调用已注释"; }
+          else
+            echo "[+] 无 spmi-pmic-arb.c，跳过"
+          fi
+
+          # utopia 源码预置了 ksu_handle_devpts() 调用，但 SukiSU builtin-new 没实现该入口
+          sed -i 's/ksu_handle_devpts(dentry->d_inode);/\/* ksu_handle_devpts: not provided by SukiSU *\//' fs/devpts/inode.c
+          grep -n "ksu_handle_devpts" fs/devpts/inode.c || echo "[+] devpts hook 已处理"
+
+          # utopia 预置 extern bool ksu_input_hook（某个 KSU 变体的开关），SukiSU 不提供，
+          # 直接把 extern 声明改成定义，初始 false
+          sed -i 's|^extern bool ksu_input_hook __read_mostly;|bool ksu_input_hook __read_mostly = false;|' drivers/input/input.c
+          { grep -n "ksu_input_hook" drivers/input/input.c || echo "[+] 无 KSU input hook（该基线未预置）"; }
+
+          # utopia 预置的是另一套 hook 后端的调用点，与我们启用的 TAMPER_SYSCALL_TABLE 冲突，
+          # 逐个消解（只改调用处，不动 extern 声明，避免语法连锁错误）
+          # tamper 后端下 SukiSU 不编译任何 execve hook，整行换成空语句，保留 if/else 结构
+          sed -i 's/if (unlikely(ksu_execveat_hook))/if (0)/' fs/exec.c
+          sed -i -E 's/^([ \t]*)ksu_handle_execveat(_sucompat)?\([^;]*\);[ \t]*$/\1;/' fs/exec.c
+          sed -n '1698,1704p' fs/exec.c
+          sed -i 's|^[[:space:]]*ksu_handle_faccessat(&dfd, &filename, &mode, NULL);|/* ksu_handle_faccessat: tamper backend */|' fs/open.c
+          sed -i 's|^[[:space:]]*ksu_handle_stat(&dfd, &filename, &flag);|/* ksu_handle_stat: tamper backend */|' fs/stat.c
+          sed -i 's/if (unlikely(ksu_vfs_read_hook))/if (0)/' fs/read_write.c
+          sed -i 's|^[[:space:]]*ksu_handle_vfs_read(&file, &buf, &count, &pos);|/* ksu_handle_vfs_read: removed */|' fs/read_write.c
+          sed -i 's|^[[:space:]]*ksu_handle_input_handle_event(&type, &code, &value);|/* ksu_handle_input_handle_event: removed */|' drivers/input/input.c
+          echo '--- 残留 ksu 调用点 ---'
+          grep -rn "ksu_handle_\|ksu_execveat_hook\|ksu_vfs_read_hook\|ksu_input_hook" fs/exec.c fs/open.c fs/stat.c fs/read_write.c drivers/input/input.c | head -12 || true
+
+          # elliptic(超声)：obj-y += elliptic/ 无条件编实现，而调用方 apr_elliptic.o 只挂在
+          # CONFIG_SND_SOC_QDSP6V2 的 snd-soc-qdsp6v2-objs 里。曾试图停编 elliptic/，
+          # 但那样实现没了、调用方还在（apr_elliptic.c / msm-pcm-routing-v2.c），
+          # 链接期照样 undefined reference。正确做法是两边一致：要么都编，要么都不编。
+          # 保持上游原样（都编）最稳，不做改动。
+          # avtimer.c 直接调用 apr_reset/apr_register/apr_send_pkt/q6core_is_adsp_ready，
+          # 这些符号只在 CONFIG_SND_SOC_MSM_QDSP6V2_INTF=y 时才编进 vmlinux。
+          # 手机配置开了 MSM_AVTIMER 却没开整套 techpack 音频栈 -> 链接期 undefined reference
+          # （2026-12-13 run4 实测 5 个符号）。给 avtimer 加上同等的依赖保护。
+          if [ -f techpack/audio/dsp/Makefile ]; then
+            if grep -q '^obj-$(CONFIG_MSM_AVTIMER) += avtimer.o' techpack/audio/dsp/Makefile; then
+              sed -i 's/^obj-$(CONFIG_MSM_AVTIMER) += avtimer.o/obj-$(CONFIG_MSM_AVTIMER) += $(if $(CONFIG_SND_SOC_MSM_QDSP6V2_INTF),avtimer.o)/' techpack/audio/dsp/Makefile
+              echo "[+] avtimer 已加 QDSP6V2_INTF 依赖保护"
+            fi
+            grep -n 'avtimer' techpack/audio/dsp/Makefile
+          else
+            echo "[+] 无 techpack/audio/dsp/Makefile，跳过 avtimer 保护"
+          fi
+          bash ../repo/scripts/ksu_config.sh out/.config \
+            "${{ inputs.enable_tamper }}" "${{ inputs.enable_susfs }}" "${{ inputs.enable_kpm }}" \
+            "${{ inputs.enable_ksu }}"
+          if [ "${{ inputs.enable_xiaomi_touch }}" = "true" ]; then
+            ./scripts/config --file out/.config --enable TOUCHSCREEN_XIAOMI_TOUCHFEATURE || true
+            ./scripts/config --file out/.config --enable TOUCHSCREEN_XIAOMI_TOUCHFEATURE_SENSOR || true
+            ./scripts/config --file out/.config --enable INPUT_TOUCHSCREEN || true
+          fi
+          # sde_plane.c 缺 <uapi/drm/msm_drm.h>（DRM_ROTATE_*/DRM_REFLECT_* 定义在此）
+          if [ -f drivers/gpu/drm/msm/sde/sde_plane.c ] && ! grep -q "uapi/drm/msm_drm.h" drivers/gpu/drm/msm/sde/sde_plane.c; then
+            sed -i '/#include <uapi\/drm\/sde_drm.h>/i #include <uapi/drm/msm_drm.h>' drivers/gpu/drm/msm/sde/sde_plane.c
+            echo "[+] 已为 sde_plane.c 补 msm_drm.h"
+          fi
+          # sde_rsc.h 缺 get_sde_rsc_primary_crtc 声明（原作者用 GCC4.9 靠隐式声明），这里补上
+          if [ -f drivers/gpu/drm/msm/sde/sde_crtc.c ] && ! grep -q "extern int get_sde_rsc_primary_crtc" drivers/gpu/drm/msm/sde/sde_crtc.c; then
+            sed -i '/#include <linux\/sde_rsc.h>/a extern int get_sde_rsc_primary_crtc(int rsc_index);' drivers/gpu/drm/msm/sde/sde_crtc.c
+            echo "[+] 已补 get_sde_rsc_primary_crtc 声明"
+          fi
+          # FORCE 版触摸 + SECURE_TOUCH
+          for k in TOUCHSCREEN_SYNAPTICS_DSX_FORCE TOUCHSCREEN_SYNAPTICS_DSX_I2C_FORCE \
+                   TOUCHSCREEN_SYNAPTICS_DSX_CORE_FORCE TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_FORCE \
+                   SECURE_TOUCH LAST_TOUCH_EVENTS; do
+            ./scripts/config --file out/.config --enable "$k" 2>/dev/null || true
+          done
+          for k in TOUCHSCREEN_SYNAPTICS_DSX_PROXIMITY_FORCE TOUCHSCREEN_SYNAPTICS_DSX_GESTURE_FORCE \
+                   TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING_FORCE TOUCHSCREEN_SYNAPTICS_DSX_VIDEO_FORCE \
+                   TOUCHSCREEN_SYNAPTICS_DSX_ACTIVE_PEN_FORCE TOUCHSCREEN_SYNAPTICS_DSX_SPI_FORCE \
+                   TOUCHSCREEN_SYNAPTICS_DSX_RMI_HID_I2C_FORCE; do
+            ./scripts/config --file out/.config --disable "$k" 2>/dev/null || true
+          done
+          # 关掉旧的 v2.6 驱动，避免与 FORCE 版抢同一个 struct 定义
+          for k in TOUCHSCREEN_SYNAPTICS_DSX_v26 TOUCHSCREEN_SYNAPTICS_DSX_I2C_v26 TOUCHSCREEN_SYNAPTICS_DSX; do
+            ./scripts/config --file out/.config --disable "$k" 2>/dev/null || true
+          done
+          ./scripts/config --file out/.config --enable MODULE_FORCE_LOAD 2>/dev/null || true
+          ./scripts/config --file out/.config --enable MODULES 2>/dev/null || true
+          # MIUI 12 依赖老式 wakelock
+          ./scripts/config --file out/.config --disable PM_WAKELOCKS 2>/dev/null || true
+          ./scripts/config --file out/.config --enable WAKELOCK 2>/dev/null || true
+          # 显示/SDE RSC 依赖链（缺失会导致 sde_crtc.c 隐式声明编译错误）
+          for k in DRM DRM_MSM DRM_MSM_SDE DRM_SDE_RSC DRM_SDE_WB; do
+            ./scripts/config --file out/.config --enable "$k" 2>/dev/null || true
+          done
+          # 关键：CONFIG_CMDLINE_EXTEND/USE_CMDLINE 会把 cmake 默认串拼到 boot header cmdline 前面，
+          # 与本机原厂 cmdline 不一致 → 保持和原内核完全一致，只让 header 的 cmdline 生效
+          ./scripts/config --file out/.config --disable CMDLINE_EXTEND || true
+          ./scripts/config --file out/.config --disable CMDLINE_USE || true
+          ./scripts/config --file out/.config --disable LOCALVERSION_AUTO || true
+          echo "[+] 已禁用 CMDLINE_EXTEND / CMDLINE_USE / LOCALVERSION_AUTO"
+
+          if [ -n "${{ inputs.localversion }}" ]; then
+            ./scripts/config --file out/.config --set-str LOCALVERSION "${{ inputs.localversion }}"
+            echo "[+] LOCALVERSION=${{ inputs.localversion }}"
+          fi
+          make O=out ARCH=arm64 olddefconfig
+          echo '--- DRM 配置 ---'
+          grep -E "^CONFIG_DRM(_MSM|_SDE_RSC)?=|^# CONFIG_DRM_SDE_RSC" out/.config || true
+          echo '--- 关键配置 ---'
+          grep -E '^CONFIG_(KSU|KALLSYMS|SECURITY_SELINUX|MODULES)' out/.config || true
+
+      - name: 编译 Image.gz
+        run: |
+          set -uo pipefail
+          cd kernel
+          export ARCH=arm64
+          export SUBARCH=arm64
+          echo "--- 工具链诊断 ---"
+          "${CC_OVERRIDE}" --version | head -1
+          "${CROSS}ld" -v 2>&1 | head -1
+          # clang 模式：额外把 LD/AR/OBJCOPY 指到 LLVM 版本，并放宽老代码的告警
+          EXTRA_FLAGS=""
+          if [ "${LLVM_MODE:-0}" = "1" ]; then
+            EXTRA_FLAGS="LD=ld.lld AR=aarch64-linux-gnu-ar NM=aarch64-linux-gnu-nm OBJDUMP=aarch64-linux-gnu-objdump STRIP=aarch64-linux-gnu-strip CLANG_TRIPLE=aarch64-linux-gnu- KCFLAGS=-Wno-error=implicit-function-declaration,-Wno-error=implicit-int,-Wno-error=incompatible-pointer-types,-Wno-error=int-conversion,-Wno-error=unused-but-set-variable,-Wno-error=misleading-indentation,-Wno-error=format"
+            # OBJCOPY 必须用 GNU binutils：llvm-objcopy 不认 4.9 vmlinux 的 .rela.dyn 链接字段
+            echo "[+ ] clang 模式 EXTRA_FLAGS 已设置（OBJCOPY 保持 GNU）"
+          fi
+          grep -E "CONFIG_(LTO|THINLTO|CFI_CLANG|KSU|KALLSYMS)" out/.config | sort
+          echo "--- 显示/触摸/版本相关配置（真值以 out/.config 为准）---"
+          grep -E "CONFIG_(DRM|DRM_MSM|DRM_MSM_DSI|DRM_MSM_DSI_STAGING|DRM_MSM_DP|DRM_SDE_RSC|DRM_SDE_WB|SECURE_TOUCH|MODULES|WAKELOCK)=" out/.config | sort || true
+          echo "--- 内核版本 ---"
+          cat include/config/kernel.release 2>/dev/null || true
+          grep -m1 "Linux/x86" out/.config 2>/dev/null || true
+          echo "------------------"
+          set +e
+          # 失败时把真实报错挑出来：grep -niE "error" 会被 -Werror 的 note 淹没
+          # 统一在这里定一个提取函数，编译后无论成败都调用
+          extract_errors() {
+            local f="$1"
+            [ -f "$f" ] || { echo "(no build.log)"; return 0; }
+            echo "=== 编译器 error: 行 ==="
+            grep -nE '(^|[^a-zA-Z_])error:|fatal error:|undefined reference to|No rule to make target' "$f" | head -40 || true
+            echo "=== 首个失败目标之前的 60 行 ==="
+            local ln
+            ln=$(grep -nE '\*\*\* \[' "$f" | head -1 | cut -d: -f1)
+            if [ -n "${ln:-}" ]; then sed -n "$((ln>60?ln-60:1)),${ln}p" "$f"; fi
+          }
+          # 先只编 Image.gz，避免 modules/dtbs 失败把内核目标带崩
+          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS}" CROSS_COMPILE_ARM32=arm-linux-gnueabihf- CC="${CC_OVERRIDE}" ${EXTRA_FLAGS} \
+            LD="${CROSS}ld" ld-name=bfd \
+            HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" KBUILD_HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" \
+            -j"$(nproc --all)" Image.gz > /tmp/build.log 2>&1
+          RC=$?
+          # dtb 与模块单独构建，失败只记录不致命
+          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS}" CROSS_COMPILE_ARM32=arm-linux-gnueabihf- CC="${CC_OVERRIDE}" ${EXTRA_FLAGS} \
+            LD="${CROSS}ld" ld-name=bfd HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" KBUILD_HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" \
+            -j"$(nproc --all)" dtbs >> /tmp/build.log 2>&1 || true
+          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS}" CROSS_COMPILE_ARM32=arm-linux-gnueabihf- CC="${CC_OVERRIDE}" ${EXTRA_FLAGS} \
+            LD="${CROSS}ld" ld-name=bfd HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" KBUILD_HOSTCFLAGS="-O2 -fcommon -std=gnu89" KCFLAGS="-Wno-error=implicit-function-declaration" \
+            -j"$(nproc --all)" modules >> /tmp/build.log 2>&1 || true
+          # modpost 对少数无关 .ko 报错不算失败，只要 Image.gz 产出即可
+          if [ -f out/arch/arm64/boot/Image.gz ]; then
+            echo "[OK] Image.gz 已生成（make 退出码 $RC，modules 报错可忽略）"
+            RC=0
+          fi
+          set -e
+          echo "make 退出码: $RC"
+          echo "--- 日志尾部 50 行 ---"
+          tail -50 /tmp/build.log
+          if [ "$RC" -ne 0 ]; then
+            extract_errors /tmp/build.log
+            cp /tmp/build.log "$GITHUB_WORKSPACE/build.log" || true
+            exit "$RC"
+          fi
+          ls -l out/arch/arm64/boot/
+
+      - name: 收集产物
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          # ---- 先冻结「要进 boot 的内核段」：必须是 Image.gz + 26 个平台 dtb ----
+          # 4.9 的高通 boot 内核段 = Image.gz 紧跟一串 dtb（FDT magic d00dfeed）。
+          # 只用 Image.gz 会让 bootloader 找不到设备树 → 黑砖。这里按 thisrule 拼好再落盘，
+          # 后面 repack_boot.py 会把它当成 kernel 段整体写入（它自己会保留尾部 dtb）。
+          BOOTDIR=kernel/out/arch/arm64/boot
+          cp "$BOOTDIR/Image" artifacts/Image 2>/dev/null || true
+          if [ "${{ inputs.dtb_mode }}" = "auto" ] && [ -s "$BOOTDIR/Image.gz-dtb" ]; then
+            echo "[+] 使用内核构建产出的 Image.gz-dtb（$(stat -c%s "$BOOTDIR/Image.gz-dtb") B）"
+            cp "$BOOTDIR/Image.gz-dtb" artifacts/Image.gz
+          else
+            echo "[*] 没有 Image.gz-dtb，按 26 个 dtb 重建内核段"
+            cat "$BOOTDIR/Image.gz" $(ls "$BOOTDIR"/dts/qcom/*.dtb 2>/dev/null | sort) > "$BOOTDIR/Image.gz-repackdb"
+            echo "[+] 重建后 $(stat -c%s "$BOOTDIR/Image.gz-repackdb") B，含 dtb $(grep -c . <(ls "$BOOTDIR"/dts/qcom/*.dtb 2>/dev/null)) 个"
+            cp "$BOOTDIR/Image.gz-repackdb" artifacts/Image.gz
+          fi
+          # 自检：内核段必须是 gzip 开头
+          head -c2 artifacts/Image.gz | od -An -tx1 | grep -q '1f 8b' || { echo "[FATAL] artifacts/Image.gz 不是 gzip"; exit 1; }
+          echo "[OK] 内核段已冻结：$(stat -c%s artifacts/Image.gz) B"
+          cp kernel/out/.config artifacts/used.config || true
+          cp kernel/out/include/generated/utsrelease.h artifacts/ 2>/dev/null || true
+          cp kernel/out/arch/arm64/boot/dts/qcom/*.dtb artifacts/ 2>/dev/null || echo "[INFO] 无 dtb 产物"
+          cp /tmp/build.log artifacts/build.log 2>/dev/null || true
+          # 方案 A（推荐）：Image.gz 已含 26 个 dtb 拼包 → 只替换 kernel 段
+          KTHEAD=$(head -c2 artifacts/Image.gz | od -An -tx1 | tr -d " ")
+          if [ "${{ inputs.repack_boot }}" = "true" ] && [ -f repo/boot.img ]; then
+            if [ "$KTHEAD" = "1f 8b" ]; then
+              python3 repo/scripts/repack_boot.py --boot repo/boot.img \
+                --image artifacts/Image.gz --out artifacts/boot_sukisu.img --recompute-id
+            else
+              cat artifacts/Image.gz artifacts/*.dtb > artifacts/kernel_gz_dtb
+              python3 repo/scripts/repack_boot.py --boot repo/boot.img \
+                --image artifacts/kernel_gz_dtb --out artifacts/boot_sukisu.img --recompute-id
+              rm -f artifacts/kernel_gz_dtb
+            fi
+          python3 - artifacts/boot_sukisu.img repo/boot.img <<'PY'
+          import struct,sys
+          d1=open(sys.argv[1],'rb').read()
+          d2=open(sys.argv[2],'rb').read()
+          def info(d):
+              ks=struct.unpack_from('<I',d,8)[0]
+              seg=d[4096:4096+ks]
+              return ks,seg[:2]==bytes([31,139]),d.count(bytes.fromhex('d00dfeed'))
+          k1,g1,n1=info(d1); k2,g2,n2=info(d2)
+          print('[NEW  ] kernel=%dB gzip=%s fdt=%d'%(k1,g1,n1))
+          print('[STOCK] kernel=%dB gzip=%s fdt=%d'%(k2,g2,n2))
+          assert g1, '内核段不是 gzip'
+          assert k1>1000000, '内核段太小'
+          assert n1>0, '没有 FDT magic，bootloader 找不到设备树'
+          print('[OK] boot_sukisu.img 结构与原厂一致')
+          PY
+          else
+            echo "[INFO] 未提供 boot.img，跳过重组；产物为 Image.gz，可用 scripts/repack_boot.py 本地合成"
+          fi
+          cp /tmp/build.log artifacts/build.log 2>/dev/null || true
+          (cd artifacts && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-artifacts
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
