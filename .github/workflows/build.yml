@@ -436,14 +436,15 @@ jobs:
           ./scripts/config --file out/.config --disable CMDLINE_USE || true
           ./scripts/config --file out/.config --disable LOCALVERSION_AUTO || true
           echo "[+] 已禁用 CMDLINE_EXTEND / CMDLINE_USE / LOCALVERSION_AUTO"
-          # ZSWAP：4.9 内核默认不带，开着才能把匿名页压缩进 zram（zpool+zbud+crypto_lzo 三件套）
+          # ZSWAP：4.9 mm/Kconfig 里 ZSWAP 依赖 FRONTSWAP && CRYPTO，缺 FRONTSWAP 会被
+          # olddefconfig 静默清掉。依赖项必须全部一起给，且注入后要复查。
           if [ "${{ inputs.enable_zswap }}" = "true" ]; then
-            for k in ZSWAP ZPOOL ZBUD CRYPTO_LZO CRYPTO_DEFLATE; do
+            for k in SWAP FRONTSWAP ZSWAP ZPOOL ZBUD Z3FOLD CRYPTO CRYPTO_LZO CRYPTO_DEFLATE; do
               ./scripts/config --file out/.config --enable "$k" 2>/dev/null || true
             done
             ./scripts/config --file out/.config --set-val ZSWAP_ZPOOL_DEFAULT zbud 2>/dev/null || true
             ./scripts/config --file out/.config --set-val ZSWAP_DEFAULT_COMPRESSOR lzo 2>/dev/null || true
-            echo "[+] 已启用 ZSWAP (zpool/zbud/lzo)"
+            echo "[+] 已注入 ZSWAP 依赖链 (SWAP/FRONTSWAP/ZPOOL/ZBUD/lzo)"
           else
             ./scripts/config --file out/.config --disable ZSWAP 2>/dev/null || true
           fi
@@ -457,6 +458,17 @@ jobs:
           grep -E "^CONFIG_DRM(_MSM|_SDE_RSC)?=|^# CONFIG_DRM_SDE_RSC" out/.config || true
           echo '--- 关键配置 ---'
           grep -E '^CONFIG_(KSU|KALLSYMS|SECURITY_SELINUX|MODULES)' out/.config || true
+
+          # ZSWAP 复查：依赖没满足时 olddefconfig 会静默删掉这一项，必须在 CI 里炸掉而不是交付残缺内核
+          if [ "${{ inputs.enable_zswap }}" = "true" ]; then
+            if ! grep -q '^CONFIG_ZSWAP=y' out/.config; then
+              echo '[FATAL] CONFIG_ZSWAP 未生效，依赖链缺失：'
+              grep -E '^CONFIG_(SWAP|FRONTSWAP|ZPOOL|ZBUD|CRYPTO|CRYPTO_LZO)=|^# CONFIG_(SWAP|FRONTSWAP|ZPOOL|ZBUD|ZSWAP)( |$)' out/.config || true
+              exit 1
+            fi
+            echo "[+] CONFIG_ZSWAP=y 已确认"
+            grep -E '^CONFIG_(ZSWAP|FRONTSWAP|ZPOOL|ZBUD)' out/.config || true
+          fi
 
       - name: 编译 Image.gz
         run: |
