@@ -6,7 +6,7 @@ on:
       kernel_repo:
         description: '内核源码仓库（owner/repo）'
         required: true
-        default: 'unknownbaka/utopia_kernel_polaris'
+        default: 'LineageOS/android_kernel_xiaomi_sdm845'
       toolchain:
         description: '编译器：gcc=GCC 9/10（默认）；clang=LLVM（与原厂 IX 内核同源，RAMDISK/init 交接兼容性更好）'
         required: false
@@ -16,13 +16,13 @@ on:
       kernel_branch:
         description: '分支 / 标签'
         required: true
-        default: 'main'
+        default: 'lineage-22.2'
       defconfig:
-        description: 'defconfig 名（MIUI 用 stock_defconfig，自定义 ROM 用 polaris_defconfig）'
+        description: 'defconfig 名（本仓库用 polaris_device_extracted.config）'
         required: true
-        default: 'stock_defconfig'
+        default: 'polaris_device_extracted.config'
       ksu_source:
-        description: 'SukiSU 源码来源：tarball=仓库内 vendor/ksu-<分支>.tar.gz（自包含，推荐）；其它值=回退 GitHub 归档'
+        description: 'SukiSU 源码来源：tarball=仓库内 vendor/ksu-<分支>.tar.gz（自包含，推荐）；github=从 codeload 拉归档'
         required: false
         type: choice
         options: [tarball, github]
@@ -54,19 +54,19 @@ on:
       enable_relaxed_modules:
         description: '放宽模块加载校验（允许 vendor 异版本 .ko，恢复 WiFi/相机）'
         type: boolean
-        default: true
+        default: false
       enable_miui_touch_force:
         description: '移植 dipper-q-oss 的 FORCE 版触摸驱动（MIUI HAL 依赖它 + SECURE_TOUCH）'
         type: boolean
-        default: true
+        default: false
       enable_wakelock:
         description: '确保老式 CONFIG_WAKELOCK 可用（MIUI 12 电源键唤醒依赖它）'
         type: boolean
-        default: true
+        default: false
       enable_xiaomi_touch:
         description: '移植小米 xiaomi_touch 触摸框架（MIUI 触摸 HAL 依赖它）'
         type: boolean
-        default: true
+        default: false
       enable_ksu:
         description: '启用 KernelSU（对照实验时关掉）'
         type: boolean
