@@ -47,6 +47,11 @@ on:
         type: choice
         options: [full, umbrella]
         default: full
+      enable_zswap:
+        description: '编译 CONFIG_ZSWAP（把匿名页压缩进 zram，4.9 内存救星）'
+        type: boolean
+        default: true
+
       localversion:
         description: 'CONFIG_LOCALVERSION（对齐原厂填 -perf-g83532fd）'
         required: false
@@ -431,6 +436,17 @@ jobs:
           ./scripts/config --file out/.config --disable CMDLINE_USE || true
           ./scripts/config --file out/.config --disable LOCALVERSION_AUTO || true
           echo "[+] 已禁用 CMDLINE_EXTEND / CMDLINE_USE / LOCALVERSION_AUTO"
+          # ZSWAP：4.9 内核默认不带，开着才能把匿名页压缩进 zram（zpool+zbud+crypto_lzo 三件套）
+          if [ "${{ inputs.enable_zswap }}" = "true" ]; then
+            for k in ZSWAP ZPOOL ZBUD CRYPTO_LZO CRYPTO_DEFLATE; do
+              ./scripts/config --file out/.config --enable "$k" 2>/dev/null || true
+            done
+            ./scripts/config --file out/.config --set-val ZSWAP_ZPOOL_DEFAULT zbud 2>/dev/null || true
+            ./scripts/config --file out/.config --set-val ZSWAP_DEFAULT_COMPRESSOR lzo 2>/dev/null || true
+            echo "[+] 已启用 ZSWAP (zpool/zbud/lzo)"
+          else
+            ./scripts/config --file out/.config --disable ZSWAP 2>/dev/null || true
+          fi
 
           if [ -n "${{ inputs.localversion }}" ]; then
             ./scripts/config --file out/.config --set-str LOCALVERSION "${{ inputs.localversion }}"
