@@ -12,7 +12,7 @@ on:
         required: false
         type: choice
         options: [gcc, clang]
-        default: clang
+        default: gcc
       kernel_branch:
         description: '分支 / 标签'
         required: true
@@ -436,6 +436,13 @@ jobs:
           ./scripts/config --file out/.config --disable CMDLINE_EXTEND || true
           ./scripts/config --file out/.config --disable CMDLINE_USE || true
           ./scripts/config --file out/.config --disable LOCALVERSION_AUTO || true
+          # 体积控制：DEBUG_INFO 会把整套 DWARF 塞进 vmlinux，gcc 下 Image 从 ~14MB 膨胀到 ~40MB
+          # 原厂 IX 内核就是关掉的；关掉不影响功能，只影响事后用 gdb 调试
+          ./scripts/config --file out/.config --disable DEBUG_INFO || true
+          ./scripts/config --file out/.config --disable DEBUG_INFO_DWARF4 || true
+          ./scripts/config --file out/.config --disable DEBUG_INFO_SPLIT || true
+          ./scripts/config --file out/.config --disable GDB_SCRIPTS || true
+          echo "[+] DEBUG_INFO 已关闭（压缩体积，目标 Image.gz < 40MB）"
           echo "[+] 已禁用 CMDLINE_EXTEND / CMDLINE_USE / LOCALVERSION_AUTO"
           # ZSWAP：4.9 mm/Kconfig 里 ZSWAP 依赖 FRONTSWAP && CRYPTO，缺 FRONTSWAP 会被
           # olddefconfig 静默清掉。依赖项必须全部一起给，且注入后要复查。
